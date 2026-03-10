@@ -1,0 +1,120 @@
+name: Build data JSON
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'dados/**'
+      - '.github/workflows/build-data.yml'
+  workflow_dispatch: {}
+  schedule:
+    - cron: '*/30 * * * *'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas openpyxl
+      - name: Convert Excel -> JSON
+        run: |
+          python - << 'PY'
+          import pandas as pd, json, pathlib, re
+          base = pathlib.Path('.')
+          x_inc = base/'dados'/'resultado_batimento_v3.xlsx'
+          x_cn  = base/'dados'/'Funcionalidades_V1.xlsx'
+          out_dir = base/'public'/'dados'
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          # --- Incidentes ---
+          df = pd.read_excel(x_inc, engine='openpyxl')
+          # Heurística de nomes de colunas (com tolerância a variações)
+          def pick(colname):
+            for c in df.columns:
+              if re.sub(r'\W+','', c).lower().startswith(re.sub(r'\W+','', colname).lower()):
+                return c
+            return None
+          col_id = pick('Incidente')
+          col_fluxo = pick('Fluxo') or pick('Fluxo Incidente')
+          col_segmento = pick('Segmento')
+          col_cenario = pick('Cenário')
+          col_status = pick('Status')
+          col_just = pick('Justificativa')
+
+          incidents = []
+          for _,r in df.iterrows():
+            seg = (str(r.get(col_segmento,'')) or '').strip()
+            segs = []
+            if seg:
+              segs = [s.strip().lower() for s in re.split(r"[,/]+", seg) if s.strip() and 'sem segmento' not in s.lower()]
+            incidents.append({
+              'id': str(r.get(col_id,'')),
+              'fluxo': str(r.get(col_fluxo,'')).strip().lower().replace('  ',' '),
+              'segmentos': segs,
+              'status': str(r.get(col_status,'')).strip().upper() or 'NÃO INFORMADO',
+              'cn': str(r.get(col_cenario,'') or '').strip(),
+              'func': '',
+              'just': str(r.get(col_just,'') or '').strip()
+            })
+
+          (out_dir/'incidentes.json').write_text(json.dumps(incidents, ensure_ascii=False, indent=2), encoding='utf-8')
+
+          # --- CNs ---
+          df2 = pd.read_excel(x_cn, engine='openpyxl')
+          # tentar detectar colunas
+          def pick2(colname):
+            for c in df2.columns:
+              if re.sub(r'\W+','', c).lower().startswith(re.sub(r'\W+','', colname).lower()):
+                return c
+            return None
+          c_func = pick2('Fluxo Incidente') or pick2('Funcionalidade') or pick2('Fluxo')
+          c_cenario = pick2('Cenário')
+          c_seg = pick2('Segmento')
+
+          cn_rows = []
+          for _,r in df2.iterrows():
+            seg = str(r.get(c_seg,'') or '').strip()
+            segs = []
+            if seg:
+              segs = [s.strip().title() for s in re.split(r"[,/]+", seg) if s.strip()]
+            cn_rows.append({
+              'func': str(r.get(c_func,'')).strip(),
+              'cenario': str(r.get(c_cenario,'')).strip(),
+              'segmentos': segs
+            })
+
+          (out_dir/'cn.json').write_text(json.dumps(cn_rows, ensure_ascii=False, indent=2), encoding='utf-8')
+          print('Gerados:', out_dir/'incidentes.json', 'e', out_dir/'cn.json')
+          PY
+      - name: Commit JSON
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add public/dados/*.json
+            git commit -m "build: atualiza dados JSON"
+            git push
+          else
+            echo "Sem mudanças."
+      - name: Upload artifact (site)
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+  deploy:
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
